@@ -1,4 +1,4 @@
-//lsdx V0.5
+//lsdx-tft V0.1
 
 #include <Arduino.h>
 #include <Wire.h>
@@ -7,20 +7,6 @@
 #include "uDSU_Biquad.h"
 #include "uDSU_FIR.h"
 #include "RadioDisplay.h"
-
-//#define USE_TFT_DISPLAY
-
-// struct __attribute__((packed)) RadioSettings {
-//   uint32_t magic;
-//   uint32_t vfoFreqHz;
-//   uint32_t stepHz;
-//   int16_t iqGainTrim;
-//   int16_t iqPhaseTrim;
-//   int32_t xtalCalHz;  // Si5351 25 MHz crystal offset in Hz
-//   uint8_t bandwidthMode;
-//   uint8_t upperSideband;
-//   uint16_t checksum;
-// };
 
 // ============================================================================
 // 1. Hardware & DSP Configuration (LGT8F328P LQFP48 @ 32 MHz)
@@ -58,13 +44,6 @@ volatile bool displayDirty = false;
 #define FRAM_I2C_ADDR 0x50
 #define FRAM_MAGIC 0x53445232UL  // "SDR2"
 
-// enum UIMode : uint8_t {
-//   UI_TUNE = 0,
-//   UI_CAL_GAIN = 1,
-//   UI_CAL_PHASE = 2,
-//   UI_CAL_XTAL = 3
-// };
-
 volatile int8_t encDelta = 0;
 uint8_t lastEncState = 0;
 UIMode currentUIMode = UI_TUNE;
@@ -92,24 +71,7 @@ volatile uint16_t txOverruns = 0;
 #define LCD_BIT_EN 0x04
 #define LCD_BIT_BACKLIGHT 0x08
 
-// bool lcdPresent = false;
-// bool = false;
-// char lcdCurrLine1[17] = "                ";
-// char lcdCurrLine2[17] = "                ";
-// char lcdNextLine1[17] = "                ";
-// char lcdNextLine2[17] = "                ";
-// uint8_t lcdScanRow = 0;
-// uint8_t lcdScanCol = 0;
-// volatile bool displayDirty = false;
 
-// ============================================================================
-// 2. Filter Objects & Pre-Scaled Coefficients (2-Byte Aligned in SRAM)
-// ============================================================================
-// enum FilterBandwidth : uint8_t {
-//   BW_CW_400HZ = 0,
-//   BW_SSB_NARROW = 1,
-//   BW_SSB_WIDE = 2
-// };
 
 // Default 4th-order Butterworth Low-Pass @ fc = 2.8 kHz, fs = 15,625 Hz (Q14)
 uDSU_Biquad sectionsI[] = {
@@ -351,151 +313,7 @@ void loadSettingsFromFRAM() {
   setReceiverBandwidth((FilterBandwidth)radioCfg.bandwidthMode);
   vfoDirty = true;
 }
-// // ============================================================================
-// // 7. Non-Blocking Incremental I2C 16x2 LCD Driver
-// // ============================================================================
-// void lcdWriteNibble(uint8_t nibble, uint8_t flags) {
-//   if (!lcdPresent) return;
-//   uint8_t data = (nibble & 0xF0) | flags | LCD_BIT_BACKLIGHT;
-//   Wire.beginTransmission(LCD_I2C_ADDR);
-//   Wire.write(data | LCD_BIT_EN);
-//   Wire.write(data & ~LCD_BIT_EN);
-//   Wire.endTransmission();
-// }
-// void lcdWriteCmd(uint8_t cmd) {
-//   lcdWriteNibble(cmd & 0xF0, 0);
-//   lcdWriteNibble((cmd << 4) & 0xF0, 0);
-//   if (cmd == 0x01 || cmd == 0x02) delay(2);
-// }
-// void lcdWriteChar(uint8_t ch) {
-//   lcdWriteNibble(ch & 0xF0, LCD_BIT_RS);
-//   lcdWriteNibble((ch << 4) & 0xF0, LCD_BIT_RS);
-// }
-// void setupI2CLCD() {
-//   Wire.beginTransmission(LCD_I2C_ADDR);
-//   lcdPresent = (Wire.endTransmission() == 0);
-//   if (!lcdPresent) return;
-//   delay(50);
-//   lcdWriteNibble(0x30, 0);
-//   delay(5);
-//   lcdWriteNibble(0x30, 0);
-//   delayMicroseconds(150);
-//   lcdWriteNibble(0x30, 0);
-//   lcdWriteNibble(0x20, 0);
-//   lcdWriteCmd(0x28);
-//   lcdWriteCmd(0x0C);
-//   lcdWriteCmd(0x06);
-//   lcdWriteCmd(0x01);
-// }
-// // Lightweight fixed-width LCD formatting helpers (zero stdio/heap/stack bloat)
-// static void lcdFillSpaces(char *dst, uint8_t len) {
-//   for (uint8_t i = 0; i < len; i++) dst[i] = ' ';
-// }
-// static void lcdCopyFlash(char *dst, const __FlashStringHelper *fstr, uint8_t maxLen) {
-//   PGM_P p = reinterpret_cast<PGM_P>(fstr);
-//   for (uint8_t i = 0; i < maxLen; i++) {
-//     char c = (char)pgm_read_byte(p++);
-//     if (!c) break;
-//     dst[i] = c;
-//   }
-// }
-// static void lcdWriteUIntPad(char *dst, uint32_t val, uint8_t width, char padChar) {
-//   for (int8_t i = (int8_t)width - 1; i >= 0; i--) {
-//     if (val > 0 || i == (int8_t)width - 1) {
-//       dst[i] = (char)('0' + (val % 10UL));
-//       val /= 10UL;
-//     } else {
-//       dst[i] = padChar;
-//     }
-//   }
-// }
-// static void lcdWriteIntSigned(char *dst, int32_t val, uint8_t width) {
-//   bool neg = (val < 0);
-//   uint32_t uval = neg ? (uint32_t)(-val) : (uint32_t)val;
-//   dst[0] = neg ? '-' : '+';
-//   lcdWriteUIntPad(dst + 1, uval, width - 1, ' ');
-// }
-// void updateDisplayBuffers() {
-//   if (!lcdPresent) return;
-//   lcdFillSpaces(lcdNextLine1, 16);
-//   lcdFillSpaces(lcdNextLine2, 16);
-//   if (currentUIMode == UI_CAL_GAIN) {
-//     lcdCopyFlash(lcdNextLine1, F("CAL: I/Q GAIN"), 16);
-//     lcdCopyFlash(lcdNextLine2, F("TRIM:"), 5);
-//     lcdWriteUIntPad(lcdNextLine2 + 6, (uint32_t)iqGainTrim, 5, ' ');
-//   } else if (currentUIMode == UI_CAL_PHASE) {
-//     lcdCopyFlash(lcdNextLine1, F("CAL: I/Q PHASE"), 16);
-//     lcdCopyFlash(lcdNextLine2, F("TRIM:"), 5);
-//     lcdWriteIntSigned(lcdNextLine2 + 6, iqPhaseTrim, 6);
-//   } else if (currentUIMode == UI_CAL_XTAL) {
-//     lcdCopyFlash(lcdNextLine1, F("CAL: XTAL OFFSET"), 16);
-//     lcdCopyFlash(lcdNextLine2, F("HZ:"), 3);
-//     lcdWriteIntSigned(lcdNextLine2 + 4, radioCfg.xtalCalHz, 8);
-//   } else {
-//     // Line 1: "MM.KKK.HHH  STEP"
-//     uint32_t mhz = radioCfg.vfoFreqHz / 1000000UL;
-//     uint32_t khz = (radioCfg.vfoFreqHz / 1000UL) % 1000UL;
-//     uint32_t hz = radioCfg.vfoFreqHz % 1000UL;
-//     lcdWriteUIntPad(lcdNextLine1 + 0, mhz, 2, '0');
-//     lcdNextLine1[2] = '.';
-//     lcdWriteUIntPad(lcdNextLine1 + 3, khz, 3, '0');
-//     lcdNextLine1[6] = '.';
-//     lcdWriteUIntPad(lcdNextLine1 + 7, hz, 3, '0');
-//     const __FlashStringHelper *stepStr = F("100H");
-//     if (radioCfg.stepHz == 10UL) stepStr = F(" 10H");
-//     else if (radioCfg.stepHz == 100UL) stepStr = F("100H");
-//     else if (radioCfg.stepHz == 1000UL) stepStr = F("  1K");
-//     else if (radioCfg.stepHz == 10000UL) stepStr = F(" 10K");
-//     else if (radioCfg.stepHz == 100000UL) stepStr = F("100K");
-//     lcdCopyFlash(lcdNextLine1 + 12, stepStr, 4);
-//     // Line 2: "USB 2.8k [7-bar S/TX meter]"
-//     lcdCopyFlash(lcdNextLine2 + 0, upperSideband ? F("USB") : F("LSB"), 3);
-//     const __FlashStringHelper *statusStr = F("2.8k");
-//     if (txActive) {
-//       statusStr = F(" TX ");
-//     } else if (radioCfg.bandwidthMode == BW_SSB_NARROW) {
-//       statusStr = F("2.2k");
-//     } else if (radioCfg.bandwidthMode == BW_CW_400HZ) {
-//       statusStr = F("400H");
-//     }
-//     lcdCopyFlash(lcdNextLine2 + 4, statusStr, 4);
-//     uint16_t sigLevel = txActive ? (last_env << 1) : ssbAGC.peakEnv;
-//     if (!txActive && ssbAGC.gain < 256) {
-//       sigLevel += (256 - ssbAGC.gain) * 8;
-//     }
-//     uint8_t bars = sigLevel / 260;
-//     if (bars > 7) bars = 7;
-//     for (uint8_t i = 0; i < 7; i++) {
-//       lcdNextLine2[9 + i] = (i < bars) ? (char)0xFF : ' ';
-//     }
-//   }
-//    = true;
-// }
-// void serviceLCDIncremental() {
-//   if (!lcdPresent || !) return;
-//   for (uint8_t checked = 0; checked < 32; checked++) {
-//     char *currRow = (lcdScanRow == 0) ? lcdCurrLine1 : lcdCurrLine2;
-//     char *nextRow = (lcdScanRow == 0) ? lcdNextLine1 : lcdNextLine2;
-//     if (currRow[lcdScanCol] != nextRow[lcdScanCol]) {
-//       uint8_t ddramAddr = (lcdScanRow == 0 ? 0x80 : 0xC0) + lcdScanCol;
-//       lcdWriteCmd(ddramAddr);
-//       lcdWriteChar((uint8_t)nextRow[lcdScanCol]);
-//       currRow[lcdScanCol] = nextRow[lcdScanCol];
-//       lcdScanCol++;
-//       if (lcdScanCol >= 16) {
-//         lcdScanCol = 0;
-//         lcdScanRow ^= 1;
-//       }
-//       return;
-//     }
-//     lcdScanCol++;
-//     if (lcdScanCol >= 16) {
-//       lcdScanCol = 0;
-//       lcdScanRow ^= 1;
-//     }
-//   }
-//    = false;
-// }
+
 // ============================================================================
 // 8. Si5351A Quadrature LO & AD9850 DDS Drivers
 // ============================================================================
@@ -590,16 +408,6 @@ inline void ad9850WriteByte(uint8_t b) {
   }
 }
 
-// inline void ad9850WriteFast(uint32_t ftw, uint8_t ctrl = 0x00) {
-//   ad9850WriteByte((uint8_t)(ftw));
-//   ad9850WriteByte((uint8_t)(ftw >> 8));
-//   ad9850WriteByte((uint8_t)(ftw >> 16));
-//   ad9850WriteByte((uint8_t)(ftw >> 24));
-//   ad9850WriteByte(ctrl);
-//   PORTB |= (1 << PB2);
-//   PORTB &= ~(1 << PB2);
-// }
-
 inline void ad9850WriteFast(uint32_t ftw, uint8_t ctrl = 0x00) {
   ad9850WriteByte((uint8_t)(ftw));
   ad9850WriteByte((uint8_t)(ftw >> 8));
@@ -610,26 +418,6 @@ inline void ad9850WriteFast(uint32_t ftw, uint8_t ctrl = 0x00) {
   PORTD |= (1 << PD2);
   PORTD &= ~(1 << PD2);
 }
-
-
-// void setupAD9850() {
-//   DDRD |= (1 << DDD7);
-//   DDRB |= (1 << DDB0) | (1 << DDB1) | (1 << DDB2);
-//   PORTD &= ~(1 << PD7);
-//   PORTB &= ~((1 << PB0) | (1 << PB1) | (1 << PB2));
-//   // Hardware reset pulse on PB1 (Pin 9)
-//   PORTB |= (1 << PB1);
-//   delayMicroseconds(10);
-//   PORTB &= ~(1 << PB1);
-//   // Sync serial mode on W_CLK (PD7) and FQ_UD (PB2)
-//   PORTD |= (1 << PD7);
-//   delayMicroseconds(5);
-//   PORTD &= ~(1 << PD7);
-//   PORTB |= (1 << PB2);
-//   delayMicroseconds(5);
-//   PORTB &= ~(1 << PB2);
-//   ad9850WriteFast(0, 0x04);
-// }
 
 void setupAD9850() {
   DDRD |= (1 << DDD7) | (1 << DDD2);
@@ -866,26 +654,6 @@ void setupUnifiedADC() {
   ADCSRD |= (1 << 2);
   ADCSRA = (1 << ADEN) | (1 << ADPS2) | (1 << ADSC);
 }
-// void setupDualPWM() {
-//   MCUSR |= (1 << SWDD);
-//   MCUSR |= (1 << SWDD);
-//   PMX0 = (1 << WCE);
-//   PMX1 = (1 << C3AC);
-//   PMX0 = (1 << WCE);
-//   PMX2 |= (1 << 1);
-//   DDRE |= (1 << DDE3);
-//   DDRF |= (1 << DDF2);
-//   TCCR3A = 0;
-//   TCCR3B = 0;
-//   TCNT3 = 0;
-//   TCCR3A |= (1 << WGM31);
-//   TCCR3B |= (1 << WGM33) | (1 << WGM32);
-//   ICR3 = PWM_TOP;
-//   OCR3A = 511;
-//   OCR3B = 511;
-//   TCCR3A |= (1 << COM3A1) | (1 << COM3B1);
-//   TCCR3B |= (1 << CS30);
-// }
 
 void setupDualPWM() {
   MCUSR |= (1 << SWDD);
@@ -922,7 +690,7 @@ ISR(TIMER1_COMPA_vect) {
     int16_t pwmI = (isrBufI[idx] >> 2) + 512;
     if (pwmI < 0) pwmI = 0;
     if (pwmI > 1023) pwmI = 1023;
-    OCR3A = 512; //(uint16_t)pwmI;
+    OCR3A = (uint16_t)pwmI;
     int16_t rawI = (int16_t)ADC - 2048;
     ADMUX = ADC_Q_CHAN;
     ADCSRA |= (1 << ADSC);
