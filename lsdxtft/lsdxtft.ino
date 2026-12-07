@@ -1,4 +1,4 @@
-// lsdx-tft V0.2 (timing/scheduling patch)
+// lsdx-tft V0.1
 
 #include "RadioDisplay.h"
 #include "uDSU_Biquad.h"
@@ -16,15 +16,8 @@
 #define HILBERT_TAPS 47
 #define I_DELAY 22 // Calibrated group delay matching hardware/ADC skew
 
-#define TX_FIFO_LEN 32 // 32 samples @ 15.625 kSPS = 2 ms cushion (must be power of 2)
+#define TX_FIFO_LEN 8 // 8 samples @ 15.625 kSPS = 512 us cushion
 #define TX_FIFO_MASK (TX_FIFO_LEN - 1)
-
-// 1 = print worst-case loop timing over Serial every 5 s (needs Serial Monitor)
-#define TIMING_DEBUG 0
-
-// RX audio PWM gain. Original code = 0 (+/-2047 samples -> +/-32 PWM counts).
-// 4 = full scale (+/-512 counts), i.e. 24 dB louder. Change only if you want that.
-#define RX_AUDIO_GAIN_SHIFT 0
 
 // Single-Ended ADC Channels (AVCC reference = _BV(REFS0), right-adjusted)
 #define ADC_I_CHAN (_BV(REFS0) | 0x00)   // ADC0 (A0 / PC0) = RX I
@@ -70,6 +63,14 @@ volatile int16_t txFifo[TX_FIFO_LEN];
 volatile uint8_t txHead = 0;
 volatile uint8_t txTail = 0;
 volatile uint16_t txOverruns = 0;
+
+// ============================================================================
+// I2C 16x2 Character LCD Configuration (PCF8574 Backpack)
+// ============================================================================
+#define LCD_I2C_ADDR 0x27
+#define LCD_BIT_RS 0x01
+#define LCD_BIT_EN 0x04
+#define LCD_BIT_BACKLIGHT 0x08
 
 // Default 4th-order Butterworth Low-Pass @ fc = 2.8 kHz, fs = 15,625 Hz (Q14)
 uDSU_Biquad sectionsI[] = {uDSU_Biquad(2583, 5166, 2583, -10893, 4844, 14),
@@ -408,13 +409,13 @@ void updateSi5351Quadrature(uint32_t rfFreqHz)
   if (rfFreqHz > 30000000UL)
     rfFreqHz = 30000000UL;
   uint8_t rDivBits = 0;
-  uint32_t msFreq = rfFreqHz;
-  while (rDivBits < 7 && msFreq < 4800000UL)
+  uint64_t msFreq = rfFreqHz;
+  while (rDivBits < 7 && msFreq < 4800000ULL)
   {
     msFreq <<= 1;
     rDivBits++;
   }
-  uint16_t div = (uint16_t)(800000000UL / msFreq);
+  uint16_t div = (uint16_t)(800000000ULL / msFreq);
   div &= ~1U;
   if (div < 28)
     div = 28;
@@ -423,17 +424,13 @@ void updateSi5351Quadrature(uint32_t rfFreqHz)
   int32_t cal = radioCfg.xtalCalHz;
   if (cal < -100000L || cal > 100000L)
     cal = 0;
-  uint32_t pllaFreq = msFreq * (uint32_t)div; // <= ~900 MHz, fits 32 bits
-  uint32_t xtalFreq = (uint32_t)(25000000L + cal);
-  uint32_t mult = pllaFreq / xtalFreq;
-  uint32_t rem = pllaFreq % xtalFreq;
+  uint64_t pllaFreq = msFreq * (uint64_t)div;
+  uint64_t xtalFreq = (uint64_t)(25000000L + cal);
+  uint32_t mult = (uint32_t)(pllaFreq / xtalFreq);
+  uint32_t rem = (uint32_t)(pllaFreq % xtalFreq);
   uint32_t p3 = 1048575UL;
-  // AN619: a = mult, b/c = rem/xtal, P1 = 128a + floor(128b/c) - 512,
-  //        P2 = 128b - c*floor(128b/c)  (P2 is NOT b)
-  uint32_t b = (uint32_t)(((uint64_t)rem * p3) / xtalFreq); // only 64-bit op left
-  uint32_t t = (128UL * b) / p3;
-  uint32_t p1 = 128UL * mult + t - 512UL;
-  uint32_t p2 = 128UL * b - p3 * t;
+  uint32_t p2 = (uint32_t)(((uint64_t)rem * p3) / xtalFreq);
+  uint32_t p1 = 128UL * mult + ((128UL * p2) / p3) - 512UL;
   si5351WriteSynth(SI5351_REG_PLLA, p1, p2, p3, 0);
   if (div != lastQuadDiv || rDivBits != lastQuadRDivBits)
   {
@@ -511,9 +508,7 @@ void setupEnvelopePWM()
 
 inline uint32_t calcAD9850FTW(uint32_t freqHz)
 {
-  // freq * 2^32 / 125e6 as multiply-shift: 2^64/125e6 = 147573952589.676
-  // (only valid while AD9850_CLOCK_HZ == 125000000)
-  return (uint32_t)(((uint64_t)freqHz * 147573952590ULL) >> 32);
+  return (uint32_t)(((uint64_t)freqHz << 32) / AD9850_CLOCK_HZ);
 }
 
 void syncOscillatorsToVFO()
@@ -611,7 +606,7 @@ void servicePTT()
 void setupEncoderAndFRAM()
 {
   Wire.begin();
-  Wire.setClock(400000UL); // FRAM + Si5351 are fine at 400k; drop to 100000UL if the LCD backpack misbehaves
+  Wire.setClock(100000UL);
   pinMode(ENC_PIN_SW, INPUT_PULLUP);
   pinMode(PTT_PIN, INPUT_PULLUP);
   loadSettingsFromFRAM();
@@ -773,7 +768,6 @@ void handleUserInterface()
           currentUIMode = UI_CAL_VOX;
           calMicPeakEnv = 0;
           txDcEst = 2048L << 8;
-          hilbertFilter.reset();
         }
         else
         {
@@ -839,13 +833,15 @@ ISR(TIMER1_COMPA_vect)
     uint8_t idx = sampleIdx;
     // int16_t pwmI = (isrBufI[idx] >> 2) + 512;
 
-    int32_t acc = ((int32_t)isrBufI[idx] << RX_AUDIO_GAIN_SHIFT) + 32768 + (err1 << 1) - err2;
+    int32_t acc = (int32_t)isrBufI[idx] + 32768 + (err1 << 1) - err2;
     if (acc > 65535)
       acc = 65535;
     if (acc < 0)
       acc = 0;
     uint16_t pwmI = (uint16_t)(acc >> 6);
 
+    if (pwmI < 0)
+      pwmI = 0;
     if (pwmI > 1023)
       pwmI = 1023;
     OCR3A = (uint16_t)pwmI;
@@ -978,23 +974,21 @@ void processReceiverBlock()
 }
 
 // Fast speech compressor / soft-knee limiter (Q8 gain, 15.625 kSPS)
-static uint32_t micEnvQ = 0; // envelope << 6, so the slow release can't stall
+static uint16_t micEnv = 0;
 static uint16_t micGainQ8 = 512; // 2.0x nominal makeup gain (256 = 1.0x)
 
 inline int16_t compressMicSample(int16_t x)
 {
   uint16_t mag = (x < 0) ? (uint16_t)(-x) : (uint16_t)x;
   // 1. Fast attack (~2 ms), slow release (~80 ms) envelope detector
-  uint32_t m = (uint32_t)mag << 6;
-  if (m > micEnvQ)
+  if (mag > micEnv)
   {
-    micEnvQ += (m - micEnvQ) >> 4; // Fast attack
+    micEnv += (mag - micEnv) >> 4; // Fast attack
   }
   else
   {
-    micEnvQ -= (micEnvQ - m) >> 10; // Slow release
+    micEnv -= (micEnv - mag) >> 10; // Slow release
   }
-  uint16_t micEnv = (uint16_t)(micEnvQ >> 6);
   // 2. Target peak ~1500 (leaves headroom below 2047 before Hilbert overshoot)
   // Max makeup gain = 768 (3.0x), min gain = 64 (0.25x)
   uint16_t targetGain = 768;
@@ -1013,7 +1007,7 @@ inline int16_t compressMicSample(int16_t x)
   {
     micGainQ8 += ((targetGain - micGainQ8) >> 7) + 1;
   }
-  // 3. Apply gain + hard clip at +/-1950 to tame Hilbert peaks
+  // 3. Apply gain + cubic soft-clipper above +/-1600 to tame Hilbert peaks
   int32_t y = ((int32_t)x * micGainQ8) >> 8;
   if (y > 1950)
     y = 1950;
@@ -1091,9 +1085,6 @@ void processTransmitterSample(int16_t raw)
 
 void setup()
 {
-#if TIMING_DEBUG
-  Serial.begin(115200);
-#endif
   dsu_init(DSU_MM_FAST);
   memset(bufI_A, 0, sizeof(bufI_A));
   memset(bufI_B, 0, sizeof(bufI_B));
@@ -1124,39 +1115,11 @@ void setup()
 
 void loop()
 {
-#if TIMING_DEBUG
-  static uint32_t lastPassUs = 0, lastPrintMs = 0;
-  static uint16_t maxPassUs = 0, maxProcUs = 0;
-  {
-    uint32_t tu = micros();
-    uint16_t g = (uint16_t)(tu - lastPassUs);
-    lastPassUs = tu;
-    if (g > maxPassUs)
-      maxPassUs = g;
-  }
-#endif
   if (!txActive)
   {
     if (blockReady)
     {
-      if (currentUIMode == UI_CAL_VOX)
-      {
-        // Don't feed RX data through the shared Hilbert filter while the VOX
-        // calibration is using it for mic data; keep RX audio silent instead.
-        memset(procBufI, 0, BUF_LEN * sizeof(int16_t));
-      }
-      else
-      {
-#if TIMING_DEBUG
-        uint32_t t0 = micros();
-#endif
-        processReceiverBlock();
-#if TIMING_DEBUG
-        uint16_t d = (uint16_t)(micros() - t0);
-        if (d > maxProcUs)
-          maxProcUs = d;
-#endif
-      }
+      processReceiverBlock();
       blockReady = false;
     }
     if (currentUIMode == UI_CAL_VOX)
@@ -1172,8 +1135,7 @@ void loop()
   }
   else
   {
-    // Drain up to 4 queued mic samples per pass (FIFO is 32 deep)
-    for (uint8_t n = 0; n < 4 && txTail != txHead; n++)
+    if (txTail != txHead)
     {
       int16_t sample = txFifo[txTail];
       txTail = (txTail + 1) & TX_FIFO_MASK;
@@ -1183,27 +1145,7 @@ void loop()
   servicePTT();
   handleUserInterface();
   uint32_t nowMs = millis();
-
-  // Latch the DSP overrun flag for ~2 s so the display can show it, then clear.
-  {
-    static bool overrunTiming = false;
-    static uint32_t overrunSetMs = 0;
-    if (overrun)
-    {
-      if (!overrunTiming)
-      {
-        overrunTiming = true;
-        overrunSetMs = nowMs;
-      }
-      else if (nowMs - overrunSetMs > 2000)
-      {
-        overrun = false;
-        overrunTiming = false;
-      }
-    }
-  }
-
-  // Refresh the display buffers every 100 ms (cheap), in RX and TX
+  if (!txActive)
   {
     static uint32_t lastLcdRefreshMs = 0;
     if (nowMs - lastLcdRefreshMs >= 100)
@@ -1211,51 +1153,16 @@ void loop()
       lastLcdRefreshMs = nowMs;
       updateDisplayBuffers();
     }
-  }
-
-  // At most ONE slow job (I2C / SPI) per pass, so loop() gets back to
-  // blockReady / the TX FIFO quickly.
-  if (!txActive)
-  {
-    if (vfoDirty)
-    {
-      vfoDirty = false;
-      syncOscillatorsToVFO(); // Si5351 retune
-    }
-    else if (framDirty && (nowMs - lastTuneMs > 500))
+    if (framDirty && (nowMs - lastTuneMs > 500))
     {
       saveSettingsToFRAM();
       framDirty = false;
     }
-    else
-    {
-      serviceDisplayIncremental();
-    }
   }
-  else
+  serviceDisplayIncremental();
+  if (vfoDirty)
   {
-    if (vfoDirty)
-    {
-      vfoDirty = false;
-      syncOscillatorsToVFO(); // TX: only updates carrier_ftw (no I2C)
-    }
-    // Only touch the display while the TX FIFO is comfortably short
-    if (((txHead - txTail) & TX_FIFO_MASK) < 4)
-      serviceDisplayIncremental();
+    vfoDirty = false;
+    syncOscillatorsToVFO();
   }
-
-#if TIMING_DEBUG
-  if (nowMs - lastPrintMs >= 5000)
-  {
-    lastPrintMs = nowMs;
-    Serial.print(F("maxProc "));
-    Serial.print(maxProcUs);
-    Serial.print(F(" maxPass "));
-    Serial.print(maxPassUs);
-    Serial.print(F(" ovr "));
-    Serial.println((int)overrun);
-    maxProcUs = 0;
-    maxPassUs = 0;
-  }
-#endif
 }

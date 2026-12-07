@@ -2,7 +2,7 @@
 #pragma once
 #include <Arduino.h>
 
-//#define USE_TFT_DISPLAY
+#define USE_TFT_DISPLAY
 
 enum UIMode : uint8_t {
   UI_TUNE = 0,

@@ -206,7 +206,7 @@ void setupDisplay() {
   delay(120);         // Sleep Out
   tftWriteCmd(0x29);  // Display ON
 
-  tftFillRect(0, 0, 320, 240, CLR_BG);  // cleared once here (ISR not running yet)
+  tftFillRect(0, 0, 320, 240, CLR_BG);
 }
 
 // ----------------------------------------------------------------------------
@@ -308,8 +308,7 @@ static uint16_t prevAgcGain = 0;
 static uint16_t prevVoxThr = 65535;
 static bool prevOverrunFlag = false;
 static void drawStaticDashboardFrame() {
-  // No full-screen clear here: setupDisplay() already did it, and a second
-  // 320x240 fill blocks loop() for hundreds of ms with the sample ISR running.
+  tftFillRect(0, 0, 320, 240, CLR_BG);
   // Header Badge Borders (y = 6..32)
   tftDrawRect(6, 6, 62, 26, CLR_BORDER);    // Band Badge
   tftDrawRect(74, 6, 54, 26, CLR_BORDER);   // USB/LSB Badge

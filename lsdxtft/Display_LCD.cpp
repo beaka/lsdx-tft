@@ -35,18 +35,9 @@ static void lcdWriteCmd(uint8_t cmd) {
   if (cmd == 0x01 || cmd == 0x02) delay(2);
 }
 
-// Set DDRAM address and write one character in a SINGLE I2C transaction
-// (~0.2 ms at 400 kHz vs ~1.2 ms for four separate transactions at 100 kHz).
-static void lcdPutAt(uint8_t ddram, uint8_t ch) {
-  const uint8_t n[4] = {(uint8_t)(ddram & 0xF0), (uint8_t)(ddram << 4),
-                        (uint8_t)(ch & 0xF0), (uint8_t)(ch << 4)};
-  Wire.beginTransmission(LCD_I2C_ADDR);
-  for (uint8_t i = 0; i < 4; i++) {
-    uint8_t f = (n[i] & 0xF0) | LCD_BIT_BACKLIGHT | (i >= 2 ? LCD_BIT_RS : 0);
-    Wire.write(f | LCD_BIT_EN);
-    Wire.write(f);
-  }
-  Wire.endTransmission();
+static void lcdWriteChar(uint8_t ch) {
+  lcdWriteNibble(ch & 0xF0, LCD_BIT_RS);
+  lcdWriteNibble((ch << 4) & 0xF0, LCD_BIT_RS);
 }
 
 void setupDisplay() {
@@ -120,7 +111,7 @@ void updateDisplayBuffers() {
     lcdCopyFlash(lcdNextLine1, F("CAL: VOX SQUELCH"), 16);
     lcdCopyFlash(lcdNextLine2, F("THR:"), 4);
     lcdWriteUIntPad(lcdNextLine2 + 4, (uint32_t)voxSquelchEnv, 4, ' ');
-    lcdCopyFlash(lcdNextLine2 + 8, F("MIC:"), 4);
+    lcdCopyFlash(lcdNextLine2 + 8, F(" MIC:"), 5);
     lcdWriteUIntPad(lcdNextLine2 + 12, (uint32_t)calMicPeakEnv, 4, ' ');
     calMicPeakEnv = 0;
   } else {
@@ -177,7 +168,8 @@ void serviceDisplayIncremental() {
 
     if (currRow[lcdScanCol] != nextRow[lcdScanCol]) {
       uint8_t ddramAddr = (lcdScanRow == 0 ? 0x80 : 0xC0) + lcdScanCol;
-      lcdPutAt(ddramAddr, (uint8_t)nextRow[lcdScanCol]);
+      lcdWriteCmd(ddramAddr);
+      lcdWriteChar((uint8_t)nextRow[lcdScanCol]);
       currRow[lcdScanCol] = nextRow[lcdScanCol];
       lcdScanCol++;
       if (lcdScanCol >= 16) {
