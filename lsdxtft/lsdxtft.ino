@@ -1,48 +1,56 @@
-//lsdx-tft V0.1
+// lsdx-tft V0.2 (timing/scheduling patch)
 
+#include "RadioDisplay.h"
+#include "uDSU_Biquad.h"
+#include "uDSU_FIR.h"
+#include "udsu.h"
 #include <Arduino.h>
 #include <Wire.h>
 #include <lgtx8p.h>
-#include "udsu.h"
-#include "uDSU_Biquad.h"
-#include "uDSU_FIR.h"
-#include "RadioDisplay.h"
 
 // ============================================================================
 // 1. Hardware & DSP Configuration (LGT8F328P LQFP48 @ 32 MHz)
 // ============================================================================
-#define PWM_TOP 1023  // 32 MHz / 1024 = 31.25 kHz RX PWM carrier
-#define BUF_LEN 32    // 32 samples @ 15.625 kSPS = 2,048 us per RX block
+#define PWM_TOP 1023 // 32 MHz / 1024 = 31.25 kHz RX PWM carrier
+#define BUF_LEN 32   // 32 samples @ 15.625 kSPS = 2,048 us per RX block
 #define HILBERT_TAPS 47
-#define I_DELAY 22  // Calibrated group delay matching hardware/ADC skew
+#define I_DELAY 22 // Calibrated group delay matching hardware/ADC skew
 
-#define TX_FIFO_LEN 8  // 8 samples @ 15.625 kSPS = 512 us cushion
+#define TX_FIFO_LEN 32 // 32 samples @ 15.625 kSPS = 2 ms cushion (must be power of 2)
 #define TX_FIFO_MASK (TX_FIFO_LEN - 1)
 
+// 1 = print worst-case loop timing over Serial every 5 s (needs Serial Monitor)
+#define TIMING_DEBUG 0
+
+// RX audio PWM gain. Original code = 0 (+/-2047 samples -> +/-32 PWM counts).
+// 4 = full scale (+/-512 counts), i.e. 24 dB louder. Change only if you want that.
+#define RX_AUDIO_GAIN_SHIFT 0
+
 // Single-Ended ADC Channels (AVCC reference = _BV(REFS0), right-adjusted)
-#define ADC_I_CHAN (_BV(REFS0) | 0x00)    // ADC0 (A0 / PC0) = RX I
-#define ADC_Q_CHAN (_BV(REFS0) | 0x01)    // ADC1 (A1 / PC1) = RX Q
-#define ADC_MIC_CHAN (_BV(REFS0) | 0x02)  // ADC2 (A2 / PC2) = TX Mic
+#define ADC_I_CHAN (_BV(REFS0) | 0x00)   // ADC0 (A0 / PC0) = RX I
+#define ADC_Q_CHAN (_BV(REFS0) | 0x01)   // ADC1 (A1 / PC1) = RX Q
+#define ADC_MIC_CHAN (_BV(REFS0) | 0x02) // ADC2 (A2 / PC2) = TX Mic
 
 constexpr uint8_t PIN_AD9850_W_CLK = 7;
 constexpr uint8_t PIN_AD9850_DATA = 8;
 constexpr uint8_t PIN_AD9850_RST = 9;
-constexpr uint8_t PIN_AD9850_FQ_UD = 2;  //10;
+constexpr uint8_t PIN_AD9850_FQ_UD = 2; // 10;
 constexpr uint8_t PIN_ENV_PWM = 3;
 constexpr uint8_t PTT_PIN = 6;
 
 constexpr uint32_t AD9850_CLOCK_HZ = 125000000UL;
-//constexpr uint16_t VOX_SQUELCH_ENV = 0;
+// constexpr uint16_t VOX_SQUELCH_ENV = 0;
 volatile uint16_t voxSquelchEnv = 0;
 
 volatile bool displayDirty = false;
 
-// Rotary Encoder Pins (LQFP48 physical pins 35 & 36 = PF3 & PF4, Switch = Pin 4)
+// Rotary Encoder Pins (LQFP48 physical pins 35 & 36 = PF3 & PF4, Switch = Pin
+// 4)
 #define ENC_PIN_SW 4
 
 // I2C FRAM Configuration (MB85RC256V / FM24C64)
 #define FRAM_I2C_ADDR 0x50
-#define FRAM_MAGIC 0x53445232UL  // "SDR2"
+#define FRAM_MAGIC 0x53445232UL // "SDR2"
 
 volatile int8_t encDelta = 0;
 uint8_t lastEncState = 0;
@@ -63,39 +71,22 @@ volatile uint8_t txHead = 0;
 volatile uint8_t txTail = 0;
 volatile uint16_t txOverruns = 0;
 
-// ============================================================================
-// I2C 16x2 Character LCD Configuration (PCF8574 Backpack)
-// ============================================================================
-#define LCD_I2C_ADDR 0x27
-#define LCD_BIT_RS 0x01
-#define LCD_BIT_EN 0x04
-#define LCD_BIT_BACKLIGHT 0x08
-
-
-
 // Default 4th-order Butterworth Low-Pass @ fc = 2.8 kHz, fs = 15,625 Hz (Q14)
-uDSU_Biquad sectionsI[] = {
-  uDSU_Biquad(2583, 5166, 2583, -10893, 4844, 14),
-  uDSU_Biquad(3692, 7384, 3692, -15572, 11264, 14)
-};
+uDSU_Biquad sectionsI[] = {uDSU_Biquad(2583, 5166, 2583, -10893, 4844, 14),
+                           uDSU_Biquad(3692, 7384, 3692, -15572, 11264, 14)};
 
-uDSU_Biquad sectionsQ[] = {
-  uDSU_Biquad(2583, 5166, 2583, -10893, 4844, 14),
-  uDSU_Biquad(3692, 7384, 3692, -15572, 11264, 14)
-};
+uDSU_Biquad sectionsQ[] = {uDSU_Biquad(2583, 5166, 2583, -10893, 4844, 14),
+                           uDSU_Biquad(3692, 7384, 3692, -15572, 11264, 14)};
 
 uDSU_BiquadCascade biquadI(sectionsI, 2);
 uDSU_BiquadCascade biquadQ(sectionsQ, 2);
 
 // 47-tap Hilbert Transformer (fs = 15.625 kHz, 300 - 3000 Hz SSB, Q15)
 int16_t hilbertCoeffsQ15[HILBERT_TAPS] __attribute__((aligned(2))) = {
-  -218, 0, -323, 0, -456, 0, -622, 0,
-  -832, 0, -1100, 0, -1454, 0, -1946, 0,
-  -2684, 0, -3957, 0, -6823, 0, -20816, 0,
-  20816, 0, 6823, 0, 3957, 0, 2684, 0,
-  1946, 0, 1454, 0, 1100, 0, 832, 0,
-  622, 0, 456, 0, 323, 0, 218
-};
+    -218,  0, -323,  0, -456,  0, -622,  0, -832,  0, -1100,  0,
+    -1454, 0, -1946, 0, -2684, 0, -3957, 0, -6823, 0, -20816, 0,
+    20816, 0, 6823,  0, 3957,  0, 2684,  0, 1946,  0, 1454,   0,
+    1100,  0, 832,   0, 622,   0, 456,   0, 323,   0, 218};
 
 // Single shared Hilbert instance used for RX (block) and TX (sample-by-sample)
 uDSU_FIR<HILBERT_TAPS> hilbertFilter(hilbertCoeffsQ15, HILBERT_TAPS);
@@ -116,16 +107,16 @@ int16_t *procBufI = bufI_B;
 volatile int16_t *isrBufQ = bufQ_A;
 int16_t *procBufQ = bufQ_B;
 
-static int16_t delayI[I_DELAY] = { 0 };
+static int16_t delayI[I_DELAY] = {0};
 
 volatile uint8_t sampleIdx = 0;
 volatile bool blockReady = false;
 volatile bool overrun = false;
 
 // I/Q Balance & Sideband Parameters
-volatile int16_t iqGainTrim = 16384;  // Q14 nominal 1.0000
-volatile int16_t iqPhaseTrim = 0;     // Q14 nominal 0.0000
-volatile bool upperSideband = true;   // true = USB, false = LSB
+volatile int16_t iqGainTrim = 16384; // Q14 nominal 1.0000
+volatile int16_t iqPhaseTrim = 0;    // Q14 nominal 0.0000
+volatile bool upperSideband = true;  // true = USB, false = LSB
 
 // ============================================================================
 // 4. Fast Digital AGC With Noise-Floor Hold (Q8 Fixed-Point)
@@ -136,49 +127,69 @@ volatile bool upperSideband = true;   // true = USB, false = LSB
 #define AGC_MAX_GAIN 1024
 #define AGC_NOISE_FLOOR 120
 
-struct DigitalAGC {
+struct DigitalAGC
+{
   uint16_t gain = AGC_NOMINAL_GAIN;
   uint16_t hangCount = 0;
   uint16_t hangBlocks = 100;
   uint16_t peakEnv = 0;
 
-  void processBlock(int16_t *buf, uint8_t len) {
+  void processBlock(int16_t *buf, uint8_t len)
+  {
     uint16_t blockPeak = 0;
-    for (uint8_t i = 0; i < len; i++) {
+    for (uint8_t i = 0; i < len; i++)
+    {
       int16_t s = buf[i];
       uint16_t mag = (s < 0) ? (uint16_t)(-s) : (uint16_t)s;
-      if (mag > blockPeak) blockPeak = mag;
+      if (mag > blockPeak)
+        blockPeak = mag;
     }
 
     peakEnv = (peakEnv * 3 + blockPeak) >> 2;
     uint32_t predictedOut = ((uint32_t)blockPeak * gain) >> 8;
 
-    if (predictedOut > AGC_TARGET && blockPeak > 0) {
+    if (predictedOut > AGC_TARGET && blockPeak > 0)
+    {
       uint16_t targetGain = (uint16_t)(((uint32_t)AGC_TARGET << 8) / blockPeak);
-      if (targetGain < AGC_MIN_GAIN) targetGain = AGC_MIN_GAIN;
+      if (targetGain < AGC_MIN_GAIN)
+        targetGain = AGC_MIN_GAIN;
       gain = (uint16_t)((targetGain * 3 + gain) >> 2);
       hangCount = hangBlocks;
-    } else if (hangCount > 0) {
+    }
+    else if (hangCount > 0)
+    {
       hangCount--;
-    } else if (peakEnv < AGC_NOISE_FLOOR) {
-      if (gain > AGC_NOMINAL_GAIN) {
+    }
+    else if (peakEnv < AGC_NOISE_FLOOR)
+    {
+      if (gain > AGC_NOMINAL_GAIN)
+      {
         uint16_t step = ((gain - AGC_NOMINAL_GAIN) >> 5) + 1;
-        gain = (gain > AGC_NOMINAL_GAIN + step) ? (gain - step) : AGC_NOMINAL_GAIN;
-      } else if (gain < AGC_NOMINAL_GAIN) {
+        gain =
+            (gain > AGC_NOMINAL_GAIN + step) ? (gain - step) : AGC_NOMINAL_GAIN;
+      }
+      else if (gain < AGC_NOMINAL_GAIN)
+      {
         uint16_t step = ((AGC_NOMINAL_GAIN - gain) >> 5) + 1;
         gain += step;
       }
-    } else if (gain < AGC_MAX_GAIN) {
+    }
+    else if (gain < AGC_MAX_GAIN)
+    {
       uint16_t step = (gain >> 6) + 1;
       gain += step;
-      if (gain > AGC_MAX_GAIN) gain = AGC_MAX_GAIN;
+      if (gain > AGC_MAX_GAIN)
+        gain = AGC_MAX_GAIN;
     }
 
     uint16_t g = gain;
-    for (uint8_t i = 0; i < len; i++) {
+    for (uint8_t i = 0; i < len; i++)
+    {
       int32_t scaled = ((int32_t)buf[i] * g) >> 8;
-      if (scaled > 2047) scaled = 2047;
-      if (scaled < -2047) scaled = -2047;
+      if (scaled > 2047)
+        scaled = 2047;
+      if (scaled < -2047)
+        scaled = -2047;
       buf[i] = (int16_t)scaled;
     }
   }
@@ -186,49 +197,50 @@ struct DigitalAGC {
 
 DigitalAGC ssbAGC;
 
-uint16_t getAgcGain() {
-  return ssbAGC.gain;
-}
-uint16_t getAgcPeakEnv() {
-  return ssbAGC.peakEnv;
-}
+uint16_t getAgcGain() { return ssbAGC.gain; }
+
+uint16_t getAgcPeakEnv() { return ssbAGC.peakEnv; }
 
 // ============================================================================
 // 5. Switchable Roofing Filter Bandwidths
 // ============================================================================
-void setSectionCoeffs(uDSU_Biquad &sec, int16_t b0, int16_t b1, int16_t b2, int16_t a1, int16_t a2) {
+void setSectionCoeffs(uDSU_Biquad &sec, int16_t b0, int16_t b1, int16_t b2,
+                      int16_t a1, int16_t a2)
+{
   sec = uDSU_Biquad(b0, b1, b2, a1, a2, 14);
 }
 
-void setReceiverBandwidth(FilterBandwidth bw) {
+void setReceiverBandwidth(FilterBandwidth bw)
+{
   uint8_t sreg = SREG;
   cli();
 
-  switch (bw) {
-    case BW_CW_400HZ:
-      setSectionCoeffs(sectionsI[0], 1481, 0, -1481, -28793, 13422);
-      setSectionCoeffs(sectionsI[1], 1481, 0, -1481, -28793, 13422);
-      setSectionCoeffs(sectionsQ[0], 1481, 0, -1481, -28793, 13422);
-      setSectionCoeffs(sectionsQ[1], 1481, 0, -1481, -28793, 13422);
-      ssbAGC.hangBlocks = 25;
-      break;
+  switch (bw)
+  {
+  case BW_CW_400HZ:
+    setSectionCoeffs(sectionsI[0], 1481, 0, -1481, -28793, 13422);
+    setSectionCoeffs(sectionsI[1], 1481, 0, -1481, -28793, 13422);
+    setSectionCoeffs(sectionsQ[0], 1481, 0, -1481, -28793, 13422);
+    setSectionCoeffs(sectionsQ[1], 1481, 0, -1481, -28793, 13422);
+    ssbAGC.hangBlocks = 25;
+    break;
 
-    case BW_SSB_NARROW:
-      setSectionCoeffs(sectionsI[0], 1751, 3501, 1751, -12106, 2725);
-      setSectionCoeffs(sectionsI[1], 2316, 4632, 2316, -16017, 8898);
-      setSectionCoeffs(sectionsQ[0], 1751, 3501, 1751, -12106, 2725);
-      setSectionCoeffs(sectionsQ[1], 2316, 4632, 2316, -16017, 8898);
-      ssbAGC.hangBlocks = 100;
-      break;
+  case BW_SSB_NARROW:
+    setSectionCoeffs(sectionsI[0], 1751, 3501, 1751, -12106, 2725);
+    setSectionCoeffs(sectionsI[1], 2316, 4632, 2316, -16017, 8898);
+    setSectionCoeffs(sectionsQ[0], 1751, 3501, 1751, -12106, 2725);
+    setSectionCoeffs(sectionsQ[1], 2316, 4632, 2316, -16017, 8898);
+    ssbAGC.hangBlocks = 100;
+    break;
 
-    case BW_SSB_WIDE:
-    default:
-      setSectionCoeffs(sectionsI[0], 2583, 5166, 2583, -10893, 4844);
-      setSectionCoeffs(sectionsI[1], 3692, 7384, 3692, -15572, 11264);
-      setSectionCoeffs(sectionsQ[0], 2583, 5166, 2583, -10893, 4844);
-      setSectionCoeffs(sectionsQ[1], 3692, 7384, 3692, -15572, 11264);
-      ssbAGC.hangBlocks = 100;
-      break;
+  case BW_SSB_WIDE:
+  default:
+    setSectionCoeffs(sectionsI[0], 2583, 5166, 2583, -10893, 4844);
+    setSectionCoeffs(sectionsI[1], 3692, 7384, 3692, -15572, 11264);
+    setSectionCoeffs(sectionsQ[0], 2583, 5166, 2583, -10893, 4844);
+    setSectionCoeffs(sectionsQ[1], 3692, 7384, 3692, -15572, 11264);
+    ssbAGC.hangBlocks = 100;
+    break;
   }
 
   biquadI.reset();
@@ -243,40 +255,50 @@ RadioSettings radioCfg;
 bool framPresent = false;
 bool vfoDirty = false;
 
-uint16_t calcChecksum(const struct RadioSettings &cfg) {
+uint16_t calcChecksum(const struct RadioSettings &cfg)
+{
   const uint8_t *p = (const uint8_t *)&cfg;
   uint16_t sum = 0;
-  for (size_t i = 0; i < sizeof(RadioSettings) - sizeof(uint16_t); i++) {
+  for (size_t i = 0; i < sizeof(RadioSettings) - sizeof(uint16_t); i++)
+  {
     sum = (sum << 1) ^ p[i];
   }
   return sum;
 }
 
-void framWriteBlock(uint16_t memAddr, const void *src, size_t len) {
-  if (!framPresent) return;
+void framWriteBlock(uint16_t memAddr, const void *src, size_t len)
+{
+  if (!framPresent)
+    return;
   const uint8_t *p = (const uint8_t *)src;
   Wire.beginTransmission(FRAM_I2C_ADDR);
   Wire.write((uint8_t)(memAddr >> 8));
   Wire.write((uint8_t)(memAddr & 0xFF));
-  for (size_t i = 0; i < len; i++) {
+  for (size_t i = 0; i < len; i++)
+  {
     Wire.write(p[i]);
   }
   Wire.endTransmission();
 }
 
-void framReadBlock(uint16_t memAddr, void *dst, size_t len) {
-  if (!framPresent) return;
+void framReadBlock(uint16_t memAddr, void *dst, size_t len)
+{
+  if (!framPresent)
+    return;
   uint8_t *p = (uint8_t *)dst;
   Wire.beginTransmission(FRAM_I2C_ADDR);
   Wire.write((uint8_t)(memAddr >> 8));
   Wire.write((uint8_t)(memAddr & 0xFF));
   Wire.endTransmission(false);
   Wire.requestFrom((uint8_t)FRAM_I2C_ADDR, (uint8_t)len);
-  for (size_t i = 0; i < len && Wire.available(); i++) {
+  for (size_t i = 0; i < len && Wire.available(); i++)
+  {
     p[i] = Wire.read();
   }
 }
-void saveSettingsToFRAM() {
+
+void saveSettingsToFRAM()
+{
   radioCfg.magic = FRAM_MAGIC;
   radioCfg.iqGainTrim = iqGainTrim;
   radioCfg.iqPhaseTrim = iqPhaseTrim;
@@ -285,17 +307,23 @@ void saveSettingsToFRAM() {
   radioCfg.checksum = calcChecksum(radioCfg);
   framWriteBlock(0x0000, &radioCfg, sizeof(RadioSettings));
 }
-void loadSettingsFromFRAM() {
+
+void loadSettingsFromFRAM()
+{
   Wire.beginTransmission(FRAM_I2C_ADDR);
   framPresent = (Wire.endTransmission() == 0);
   bool valid = false;
-  if (framPresent) {
+  if (framPresent)
+  {
     framReadBlock(0x0000, &radioCfg, sizeof(RadioSettings));
-    if (radioCfg.magic == FRAM_MAGIC && radioCfg.checksum == calcChecksum(radioCfg)) {
+    if (radioCfg.magic == FRAM_MAGIC &&
+        radioCfg.checksum == calcChecksum(radioCfg))
+    {
       valid = true;
     }
   }
-  if (!valid) {
+  if (!valid)
+  {
     radioCfg.vfoFreqHz = 7074000UL;
     radioCfg.stepHz = 100UL;
     radioCfg.iqGainTrim = 16384;
@@ -304,7 +332,8 @@ void loadSettingsFromFRAM() {
     radioCfg.voxSquelchEnv = 0;
     radioCfg.bandwidthMode = BW_SSB_WIDE;
     radioCfg.upperSideband = 1;
-    if (framPresent) saveSettingsToFRAM();
+    if (framPresent)
+      saveSettingsToFRAM();
   }
   iqGainTrim = radioCfg.iqGainTrim;
   iqPhaseTrim = radioCfg.iqPhaseTrim;
@@ -331,13 +360,18 @@ void loadSettingsFromFRAM() {
 bool si5351Present = false;
 uint16_t lastQuadDiv = 0;
 uint8_t lastQuadRDivBits = 0;
-void si5351WriteReg(uint8_t reg, uint8_t val) {
+
+void si5351WriteReg(uint8_t reg, uint8_t val)
+{
   Wire.beginTransmission(SI5351_I2C_ADDR);
   Wire.write(reg);
   Wire.write(val);
   Wire.endTransmission();
 }
-void si5351WriteSynth(uint8_t baseReg, uint32_t p1, uint32_t p2, uint32_t p3, uint8_t rDivBits = 0) {
+
+void si5351WriteSynth(uint8_t baseReg, uint32_t p1, uint32_t p2, uint32_t p3,
+                      uint8_t rDivBits = 0)
+{
   Wire.beginTransmission(SI5351_I2C_ADDR);
   Wire.write(baseReg);
   Wire.write((uint8_t)((p3 >> 8) & 0xFF));
@@ -350,10 +384,13 @@ void si5351WriteSynth(uint8_t baseReg, uint32_t p1, uint32_t p2, uint32_t p3, ui
   Wire.write((uint8_t)(p2 & 0xFF));
   Wire.endTransmission();
 }
-void setupSi5351Quadrature() {
+
+void setupSi5351Quadrature()
+{
   Wire.beginTransmission(SI5351_I2C_ADDR);
   si5351Present = (Wire.endTransmission() == 0);
-  if (!si5351Present) return;
+  if (!si5351Present)
+    return;
   si5351WriteReg(SI5351_REG_CLK_EN, 0xFF);
   si5351WriteReg(SI5351_REG_CLK0_CTL, 0x4F);
   si5351WriteReg(SI5351_REG_CLK1_CTL, 0x4F);
@@ -361,31 +398,45 @@ void setupSi5351Quadrature() {
   lastQuadDiv = 0;
   lastQuadRDivBits = 0;
 }
-void updateSi5351Quadrature(uint32_t rfFreqHz) {
-  if (!si5351Present) return;
-  if (rfFreqHz < 50000UL) rfFreqHz = 50000UL;
-  if (rfFreqHz > 30000000UL) rfFreqHz = 30000000UL;
+
+void updateSi5351Quadrature(uint32_t rfFreqHz)
+{
+  if (!si5351Present)
+    return;
+  if (rfFreqHz < 50000UL)
+    rfFreqHz = 50000UL;
+  if (rfFreqHz > 30000000UL)
+    rfFreqHz = 30000000UL;
   uint8_t rDivBits = 0;
-  uint64_t msFreq = rfFreqHz;
-  while (rDivBits < 7 && msFreq < 4800000ULL) {
+  uint32_t msFreq = rfFreqHz;
+  while (rDivBits < 7 && msFreq < 4800000UL)
+  {
     msFreq <<= 1;
     rDivBits++;
   }
-  uint16_t div = (uint16_t)(800000000ULL / msFreq);
+  uint16_t div = (uint16_t)(800000000UL / msFreq);
   div &= ~1U;
-  if (div < 28) div = 28;
-  if (div > 126) div = 126;
+  if (div < 28)
+    div = 28;
+  if (div > 126)
+    div = 126;
   int32_t cal = radioCfg.xtalCalHz;
-  if (cal < -100000L || cal > 100000L) cal = 0;
-  uint64_t pllaFreq = msFreq * (uint64_t)div;
-  uint64_t xtalFreq = (uint64_t)(25000000L + cal);
-  uint32_t mult = (uint32_t)(pllaFreq / xtalFreq);
-  uint32_t rem = (uint32_t)(pllaFreq % xtalFreq);
+  if (cal < -100000L || cal > 100000L)
+    cal = 0;
+  uint32_t pllaFreq = msFreq * (uint32_t)div; // <= ~900 MHz, fits 32 bits
+  uint32_t xtalFreq = (uint32_t)(25000000L + cal);
+  uint32_t mult = pllaFreq / xtalFreq;
+  uint32_t rem = pllaFreq % xtalFreq;
   uint32_t p3 = 1048575UL;
-  uint32_t p2 = (uint32_t)(((uint64_t)rem * p3) / xtalFreq);
-  uint32_t p1 = 128UL * mult + ((128UL * p2) / p3) - 512UL;
+  // AN619: a = mult, b/c = rem/xtal, P1 = 128a + floor(128b/c) - 512,
+  //        P2 = 128b - c*floor(128b/c)  (P2 is NOT b)
+  uint32_t b = (uint32_t)(((uint64_t)rem * p3) / xtalFreq); // only 64-bit op left
+  uint32_t t = (128UL * b) / p3;
+  uint32_t p1 = 128UL * mult + t - 512UL;
+  uint32_t p2 = 128UL * b - p3 * t;
   si5351WriteSynth(SI5351_REG_PLLA, p1, p2, p3, 0);
-  if (div != lastQuadDiv || rDivBits != lastQuadRDivBits) {
+  if (div != lastQuadDiv || rDivBits != lastQuadRDivBits)
+  {
     lastQuadDiv = div;
     lastQuadRDivBits = rDivBits;
     uint32_t msP1 = 128UL * (uint32_t)div - 512UL;
@@ -397,18 +448,25 @@ void updateSi5351Quadrature(uint32_t rfFreqHz) {
     si5351WriteReg(SI5351_REG_CLK_EN, 0xFC);
   }
 }
-// Fast 40-bit bit-banged write using D7 (PD7 = W_CLK) and D8 (PB0 = DATA) (~6 us @ 32 MHz)
-inline void ad9850WriteByte(uint8_t b) {
-  for (uint8_t i = 0; i < 8; i++) {
-    if (b & 0x01) PORTB |= (1 << PB0);  // D8 HIGH
-    else PORTB &= ~(1 << PB0);          // D8 LOW
-    PORTD |= (1 << PD7);                // D7 (W_CLK) HIGH
-    PORTD &= ~(1 << PD7);               // D7 (W_CLK) LOW
+
+// Fast 40-bit bit-banged write using D7 (PD7 = W_CLK) and D8 (PB0 = DATA) (~6
+// us @ 32 MHz)
+inline void ad9850WriteByte(uint8_t b)
+{
+  for (uint8_t i = 0; i < 8; i++)
+  {
+    if (b & 0x01)
+      PORTB |= (1 << PB0); // D8 HIGH
+    else
+      PORTB &= ~(1 << PB0); // D8 LOW
+    PORTD |= (1 << PD7);    // D7 (W_CLK) HIGH
+    PORTD &= ~(1 << PD7);   // D7 (W_CLK) LOW
     b >>= 1;
   }
 }
 
-inline void ad9850WriteFast(uint32_t ftw, uint8_t ctrl = 0x00) {
+inline void ad9850WriteFast(uint32_t ftw, uint8_t ctrl = 0x00)
+{
   ad9850WriteByte((uint8_t)(ftw));
   ad9850WriteByte((uint8_t)(ftw >> 8));
   ad9850WriteByte((uint8_t)(ftw >> 16));
@@ -419,7 +477,8 @@ inline void ad9850WriteFast(uint32_t ftw, uint8_t ctrl = 0x00) {
   PORTD &= ~(1 << PD2);
 }
 
-void setupAD9850() {
+void setupAD9850()
+{
   DDRD |= (1 << DDD7) | (1 << DDD2);
   DDRB |= (1 << DDB0) | (1 << DDB1);
 
@@ -442,17 +501,23 @@ void setupAD9850() {
   ad9850WriteFast(0, 0x04);
 }
 
-
-void setupEnvelopePWM() {
+void setupEnvelopePWM()
+{
   pinMode(PIN_ENV_PWM, OUTPUT);
   TCCR2A = (1 << COM2B1) | (1 << WGM21) | (1 << WGM20);
   TCCR2B = (1 << CS20);
   OCR2B = 0;
 }
-inline uint32_t calcAD9850FTW(uint32_t freqHz) {
-  return (uint32_t)(((uint64_t)freqHz << 32) / AD9850_CLOCK_HZ);
+
+inline uint32_t calcAD9850FTW(uint32_t freqHz)
+{
+  // freq * 2^32 / 125e6 as multiply-shift: 2^64/125e6 = 147573952589.676
+  // (only valid while AD9850_CLOCK_HZ == 125000000)
+  return (uint32_t)(((uint64_t)freqHz * 147573952590ULL) >> 32);
 }
-void syncOscillatorsToVFO() {
+
+void syncOscillatorsToVFO()
+{
   uint32_t freq = radioCfg.vfoFreqHz;
   bool usb = upperSideband;
   uint32_t nextFtw = calcAD9850FTW(freq);
@@ -461,18 +526,23 @@ void syncOscillatorsToVFO() {
   carrier_ftw = nextFtw;
   isr_usb = usb;
   SREG = sreg;
-  if (!txActive) {
+  if (!txActive)
+  {
     updateSi5351Quadrature(freq);
   }
 }
-void resetTransmitterDSP() {
+
+void resetTransmitterDSP()
+{
   txDcEst = 2048L << 8;
   txPrevPhase = 0;
   txHead = 0;
   txTail = 0;
   txOverruns = 0;
 }
-void setTransceiverMode(bool transmit) {
+
+void setTransceiverMode(bool transmit)
+{
   cli();
   while (ADCSRA & (1 << ADSC))
     ;
@@ -481,23 +551,31 @@ void setTransceiverMode(bool transmit) {
   blockReady = false;
   txHead = 0;
   txTail = 0;
-  if (transmit) {
+  if (transmit)
+  {
     OCR3A = 512;
     OCR3B = 512;
     ADMUX = ADC_MIC_CHAN;
     ADCSRA |= (1 << ADSC);
-  } else {
+  }
+  else
+  {
     OCR2B = 0;
     ADMUX = ADC_I_CHAN;
     ADCSRA |= (1 << ADSC);
   }
-  sei();  // Explicitly re-enable global interrupts (Timer0 millis, Timer1 DSP clock, I2C)
+  sei(); // Explicitly re-enable global interrupts (Timer0 millis, Timer1 DSP
+         // clock, I2C)
   // Flush shared Hilbert history when switching between RX and TX
   hilbertFilter.reset();
-  if (transmit) {
+  if (transmit)
+  {
     resetTransmitterDSP();
-    if (si5351Present) si5351WriteReg(SI5351_REG_CLK_EN, 0xFF);
-  } else {
+    if (si5351Present)
+      si5351WriteReg(SI5351_REG_CLK_EN, 0xFF);
+  }
+  else
+  {
     memset(delayI, 0, sizeof(delayI));
     ad9850WriteFast(0, 0x04);
     lastQuadDiv = 0;
@@ -505,14 +583,20 @@ void setTransceiverMode(bool transmit) {
   }
   displayDirty = true;
 }
-void servicePTT() {
+
+void servicePTT()
+{
   static bool debouncedPtt = false;
   static uint8_t stableCount = 0;
   bool rawPtt = (digitalRead(PTT_PIN) == LOW);
-  if (rawPtt == debouncedPtt) {
+  if (rawPtt == debouncedPtt)
+  {
     stableCount = 0;
-  } else {
-    if (++stableCount >= 50) {  // Must stay in new state for 50 consecutive checks
+  }
+  else
+  {
+    if (++stableCount >= 50)
+    { // Must stay in new state for 50 consecutive checks
       stableCount = 0;
       debouncedPtt = rawPtt;
       setTransceiverMode(debouncedPtt);
@@ -520,29 +604,38 @@ void servicePTT() {
     }
   }
 }
+
 // ============================================================================
 // 9. Rotary Encoder & User Interface State Machine
 // ============================================================================
-void setupEncoderAndFRAM() {
+void setupEncoderAndFRAM()
+{
   Wire.begin();
-  Wire.setClock(100000UL);
+  Wire.setClock(400000UL); // FRAM + Si5351 are fine at 400k; drop to 100000UL if the LCD backpack misbehaves
   pinMode(ENC_PIN_SW, INPUT_PULLUP);
   pinMode(PTT_PIN, INPUT_PULLUP);
   loadSettingsFromFRAM();
 }
-const int8_t ENCODER_STATES[] PROGMEM = { 0, -1, 1, 0, 1, 0, 0, -1, -1, 0, 0, 1, 0, 1, -1, 0 };
+
+const int8_t ENCODER_STATES[] PROGMEM = {0,  -1, 1, 0, 1, 0, 0,  -1,
+                                         -1, 0,  0, 1, 0, 1, -1, 0};
 uint8_t encoderBuffer = 0;
-inline void pollEncoder() {
+
+inline void pollEncoder()
+{
   encoderBuffer <<= 2;
   uint8_t raw_port_f = PINF;
   uint8_t pinA = (raw_port_f & (1 << PINF3)) ? 2 : 0;
   uint8_t pinB = (raw_port_f & (1 << PINF4)) ? 1 : 0;
   encoderBuffer |= (pinA | pinB);
-  int8_t rotationDirection = (int8_t)pgm_read_byte(&ENCODER_STATES[(encoderBuffer & 0x0F)]);
+  int8_t rotationDirection =
+      (int8_t)pgm_read_byte(&ENCODER_STATES[(encoderBuffer & 0x0F)]);
   encDelta += rotationDirection;
   lastEncState = encoderBuffer;
 }
-void handleUserInterface() {
+
+void handleUserInterface()
+{
   pollEncoder();
   static uint32_t btnDownMs = 0;
   static uint32_t lastClickMs = 0;
@@ -551,91 +644,139 @@ void handleUserInterface() {
   bool pressed = (digitalRead(ENC_PIN_SW) == LOW);
   uint32_t now = millis();
   int8_t steps = encDelta / 4;
-  if (steps != 0) {
+  if (steps != 0)
+  {
     encDelta -= (steps * 4);
     lastTuneMs = now;
-    if (pressed && currentUIMode == UI_TUNE) {
+    if (pressed && currentUIMode == UI_TUNE)
+    {
       btnHandled = true;
       clickCount = 0;
-      if (steps > 0) {
-        radioCfg.stepHz = (radioCfg.stepHz >= 100000UL) ? 10UL : (radioCfg.stepHz * 10UL);
-      } else {
-        radioCfg.stepHz = (radioCfg.stepHz <= 10UL) ? 100000UL : (radioCfg.stepHz / 10UL);
+      if (steps > 0)
+      {
+        radioCfg.stepHz =
+            (radioCfg.stepHz >= 100000UL) ? 10UL : (radioCfg.stepHz * 10UL);
+      }
+      else
+      {
+        radioCfg.stepHz =
+            (radioCfg.stepHz <= 10UL) ? 100000UL : (radioCfg.stepHz / 10UL);
       }
       framDirty = true;
-    } else if (currentUIMode == UI_TUNE) {
-      int32_t nextFreq = (int32_t)radioCfg.vfoFreqHz + (int32_t)steps * (int32_t)radioCfg.stepHz;
-      if (nextFreq < 100000L) nextFreq = 100000L;
-      if (nextFreq > 30000000L) nextFreq = 30000000L;
+    }
+    else if (currentUIMode == UI_TUNE)
+    {
+      int32_t nextFreq = (int32_t)radioCfg.vfoFreqHz +
+                         (int32_t)steps * (int32_t)radioCfg.stepHz;
+      if (nextFreq < 100000L)
+        nextFreq = 100000L;
+      if (nextFreq > 30000000L)
+        nextFreq = 30000000L;
       radioCfg.vfoFreqHz = (uint32_t)nextFreq;
       vfoDirty = true;
       framDirty = true;
-    } else if (!txActive && currentUIMode == UI_CAL_GAIN) {
+    }
+    else if (!txActive && currentUIMode == UI_CAL_GAIN)
+    {
       iqGainTrim = constrain(iqGainTrim + steps * 16, 13000, 19500);
-    } else if (!txActive && currentUIMode == UI_CAL_PHASE) {
+    }
+    else if (!txActive && currentUIMode == UI_CAL_PHASE)
+    {
       iqPhaseTrim = constrain(iqPhaseTrim + steps * 16, -2500, 2500);
-    } else if (!txActive && currentUIMode == UI_CAL_XTAL) {
+    }
+    else if (!txActive && currentUIMode == UI_CAL_XTAL)
+    {
       int32_t calStep = pressed ? 100L : 10L;
-      if (pressed) {
+      if (pressed)
+      {
         btnHandled = true;
         clickCount = 0;
       }
-      radioCfg.xtalCalHz = constrain(radioCfg.xtalCalHz + (int32_t)steps * calStep, -50000L, 50000L);
+      radioCfg.xtalCalHz = constrain(
+          radioCfg.xtalCalHz + (int32_t)steps * calStep, -50000L, 50000L);
       vfoDirty = true;
-    } else if (!txActive && currentUIMode == UI_CAL_VOX) {
+    }
+    else if (!txActive && currentUIMode == UI_CAL_VOX)
+    {
       int32_t voxStep = pressed ? 50L : 5L;
-      if (pressed) {
+      if (pressed)
+      {
         btnHandled = true;
         clickCount = 0;
       }
-      voxSquelchEnv = (uint16_t)constrain((int32_t)voxSquelchEnv + (int32_t)steps * voxStep, 0L, 2047L);
+      voxSquelchEnv = (uint16_t)constrain(
+          (int32_t)voxSquelchEnv + (int32_t)steps * voxStep, 0L, 2047L);
     }
   }
-  if (!txActive) {
-    if (pressed) {
-      if (btnDownMs == 0) {
+  if (!txActive)
+  {
+    if (pressed)
+    {
+      if (btnDownMs == 0)
+      {
         btnDownMs = now;
         btnHandled = false;
-      } else if (!btnHandled && (now - btnDownMs > 800)) {
+      }
+      else if (!btnHandled && (now - btnDownMs > 800))
+      {
         btnHandled = true;
         clickCount = 0;
-        if (currentUIMode == UI_TUNE) {
+        if (currentUIMode == UI_TUNE)
+        {
           currentUIMode = UI_CAL_GAIN;
           ssbAGC.gain = AGC_NOMINAL_GAIN;
-        } else {
+        }
+        else
+        {
           currentUIMode = UI_TUNE;
           hilbertFilter.reset();
           saveSettingsToFRAM();
           framDirty = false;
         }
       }
-    } else {
-      if (btnDownMs != 0 && !btnHandled && (now - btnDownMs > 25)) {
+    }
+    else
+    {
+      if (btnDownMs != 0 && !btnHandled && (now - btnDownMs > 25))
+      {
         clickCount++;
         lastClickMs = now;
       }
       btnDownMs = 0;
     }
-    if (clickCount > 0 && (now - lastClickMs > 300)) {
-      if (currentUIMode == UI_TUNE) {
-        if (clickCount >= 2) {
+    if (clickCount > 0 && (now - lastClickMs > 300))
+    {
+      if (currentUIMode == UI_TUNE)
+      {
+        if (clickCount >= 2)
+        {
           radioCfg.bandwidthMode = (radioCfg.bandwidthMode + 1) % 3;
           setReceiverBandwidth((FilterBandwidth)radioCfg.bandwidthMode);
-        } else {
+        }
+        else
+        {
           upperSideband = !upperSideband;
           radioCfg.upperSideband = upperSideband ? 1 : 0;
           vfoDirty = true;
         }
         framDirty = true;
-      } else {
-        if (currentUIMode == UI_CAL_GAIN) currentUIMode = UI_CAL_PHASE;
-        else if (currentUIMode == UI_CAL_PHASE) currentUIMode = UI_CAL_XTAL;
-        //else currentUIMode = UI_CAL_GAIN;
-        else if (currentUIMode == UI_CAL_XTAL) {
+      }
+      else
+      {
+        if (currentUIMode == UI_CAL_GAIN)
+          currentUIMode = UI_CAL_PHASE;
+        else if (currentUIMode == UI_CAL_PHASE)
+          currentUIMode = UI_CAL_XTAL;
+        // else currentUIMode = UI_CAL_GAIN;
+        else if (currentUIMode == UI_CAL_XTAL)
+        {
           currentUIMode = UI_CAL_VOX;
           calMicPeakEnv = 0;
           txDcEst = 2048L << 8;
-        } else {
+          hilbertFilter.reset();
+        }
+        else
+        {
           currentUIMode = UI_CAL_GAIN;
           hilbertFilter.reset();
         }
@@ -644,10 +785,12 @@ void handleUserInterface() {
     }
   }
 }
+
 // ============================================================================
 // 10. Unified ADC, RX Timer3 PWM & 15.625 kHz Timer1 Sample Clock
 // ============================================================================
-void setupUnifiedADC() {
+void setupUnifiedADC()
+{
   DIDR0 = (1 << ADC2D) | (1 << ADC1D) | (1 << ADC0D);
   ADMUX = ADC_I_CHAN;
   ADCSRB = 0;
@@ -655,7 +798,8 @@ void setupUnifiedADC() {
   ADCSRA = (1 << ADEN) | (1 << ADPS2) | (1 << ADSC);
 }
 
-void setupDualPWM() {
+void setupDualPWM()
+{
   MCUSR |= (1 << SWDD);
   MCUSR |= (1 << SWDD);
   PMX0 = (1 << WCE);
@@ -676,21 +820,38 @@ void setupDualPWM() {
   TCCR3B |= (1 << CS30);
 }
 
-void setupTimer1SampleClock() {
+void setupTimer1SampleClock()
+{
   TCCR1A = 0;
   TCCR1B = 0;
   TCNT1 = 0;
-  OCR1A = 2047;  // 32 MHz / 2048 = 15,625 Hz sample rate
+  OCR1A = 2047; // 32 MHz / 2048 = 15,625 Hz sample rate
   TCCR1B = (1 << WGM12) | (1 << CS10);
   TIMSK1 = (1 << OCIE1A);
 }
-ISR(TIMER1_COMPA_vect) {
-  if (!txActive) {
+
+ISR(TIMER1_COMPA_vect)
+{
+  if (!txActive)
+  {
+    static int32_t err1 = 0;
+    static int32_t err2 = 0;
     uint8_t idx = sampleIdx;
-    int16_t pwmI = (isrBufI[idx] >> 2) + 512;
-    if (pwmI < 0) pwmI = 0;
-    if (pwmI > 1023) pwmI = 1023;
+    // int16_t pwmI = (isrBufI[idx] >> 2) + 512;
+
+    int32_t acc = ((int32_t)isrBufI[idx] << RX_AUDIO_GAIN_SHIFT) + 32768 + (err1 << 1) - err2;
+    if (acc > 65535)
+      acc = 65535;
+    if (acc < 0)
+      acc = 0;
+    uint16_t pwmI = (uint16_t)(acc >> 6);
+
+    if (pwmI > 1023)
+      pwmI = 1023;
     OCR3A = (uint16_t)pwmI;
+    err2 = err1;
+    err1 = acc - ((int32_t)pwmI << 6);
+
     int16_t rawI = (int16_t)ADC - 2048;
     ADMUX = ADC_Q_CHAN;
     ADCSRA |= (1 << ADSC);
@@ -702,11 +863,15 @@ ISR(TIMER1_COMPA_vect) {
     isrBufI[idx] = rawI;
     isrBufQ[idx] = rawQ;
     idx++;
-    if (idx >= BUF_LEN) {
+    if (idx >= BUF_LEN)
+    {
       idx = 0;
-      if (blockReady) {
+      if (blockReady)
+      {
         overrun = true;
-      } else {
+      }
+      else
+      {
         volatile int16_t *tmpI = isrBufI;
         volatile int16_t *tmpQ = isrBufQ;
         isrBufI = procBufI;
@@ -717,44 +882,59 @@ ISR(TIMER1_COMPA_vect) {
       }
     }
     sampleIdx = idx;
-  } else {
+  }
+  else
+  {
     int16_t rawMic = (int16_t)ADC;
     ADMUX = ADC_MIC_CHAN;
     ADCSRA |= (1 << ADSC);
     uint8_t nextHead = (txHead + 1) & TX_FIFO_MASK;
-    if (nextHead != txTail) {
+    if (nextHead != txTail)
+    {
       txFifo[txHead] = rawMic;
       txHead = nextHead;
-    } else {
+    }
+    else
+    {
       txOverruns++;
     }
   }
 }
+
 // ============================================================================
 // 11. RX & TX DSP Processing + Main Loop
 // ============================================================================
-inline void applyIQBalance(const int16_t *bufI, int16_t *bufQ, uint8_t len) {
+inline void applyIQBalance(const int16_t *bufI, int16_t *bufQ, uint8_t len)
+{
   int32_t gTrim = iqGainTrim;
   int32_t pTrim = iqPhaseTrim;
-  for (uint8_t i = 0; i < len; i++) {
+  for (uint8_t i = 0; i < len; i++)
+  {
     int32_t acc = (gTrim * bufQ[i]) + (pTrim * bufI[i]) + 8192;
     int32_t qCorr = acc >> 14;
-    if (qCorr > 2047) qCorr = 2047;
-    if (qCorr < -2047) qCorr = -2047;
+    if (qCorr > 2047)
+      qCorr = 2047;
+    if (qCorr < -2047)
+      qCorr = -2047;
     bufQ[i] = (int16_t)qCorr;
   }
 }
+
 static int32_t dcSumI = 0, dcSumQ = 0;
 static int16_t dcOffsetI = 0, dcOffsetQ = 0;
 static uint8_t dcBlockCnt = 0;
-void processReceiverBlock() {
-  for (uint8_t i = 0; i < BUF_LEN; i++) {
+
+void processReceiverBlock()
+{
+  for (uint8_t i = 0; i < BUF_LEN; i++)
+  {
     dcSumI += procBufI[i];
     dcSumQ += procBufQ[i];
     procBufI[i] -= dcOffsetI;
     procBufQ[i] -= dcOffsetQ;
   }
-  if (++dcBlockCnt >= 8) {
+  if (++dcBlockCnt >= 8)
+  {
     dcOffsetI = (int16_t)((dcSumI + 128) >> 8);
     dcOffsetQ = (int16_t)((dcSumQ + 128) >> 8);
     dcSumI = 0;
@@ -768,58 +948,82 @@ void processReceiverBlock() {
   // In-place reverse-pass I-channel delay (eliminates static tempI buffer)
   int16_t nextDelayI[I_DELAY];
   memcpy(nextDelayI, &procBufI[BUF_LEN - I_DELAY], I_DELAY * sizeof(int16_t));
-  if (upperSideband) {
-    for (int8_t i = BUF_LEN - 1; i >= I_DELAY; i--) {
+  if (upperSideband)
+  {
+    for (int8_t i = BUF_LEN - 1; i >= I_DELAY; i--)
+    {
       procBufI[i] = (procBufI[i - I_DELAY] - procBufQ[i]) >> 1;
     }
-    for (int8_t i = I_DELAY - 1; i >= 0; i--) {
+    for (int8_t i = I_DELAY - 1; i >= 0; i--)
+    {
       procBufI[i] = (delayI[i] - procBufQ[i]) >> 1;
     }
-  } else {
-    for (int8_t i = BUF_LEN - 1; i >= I_DELAY; i--) {
+  }
+  else
+  {
+    for (int8_t i = BUF_LEN - 1; i >= I_DELAY; i--)
+    {
       procBufI[i] = (procBufI[i - I_DELAY] + procBufQ[i]) >> 1;
     }
-    for (int8_t i = I_DELAY - 1; i >= 0; i--) {
+    for (int8_t i = I_DELAY - 1; i >= 0; i--)
+    {
       procBufI[i] = (delayI[i] + procBufQ[i]) >> 1;
     }
   }
   memcpy(delayI, nextDelayI, I_DELAY * sizeof(int16_t));
-  if (currentUIMode == UI_TUNE) {
+  if (currentUIMode == UI_TUNE)
+  {
     ssbAGC.processBlock(procBufI, BUF_LEN);
   }
 }
+
 // Fast speech compressor / soft-knee limiter (Q8 gain, 15.625 kSPS)
-static uint16_t micEnv = 0;
-static uint16_t micGainQ8 = 512;  // 2.0x nominal makeup gain (256 = 1.0x)
-inline int16_t compressMicSample(int16_t x) {
+static uint32_t micEnvQ = 0; // envelope << 6, so the slow release can't stall
+static uint16_t micGainQ8 = 512; // 2.0x nominal makeup gain (256 = 1.0x)
+
+inline int16_t compressMicSample(int16_t x)
+{
   uint16_t mag = (x < 0) ? (uint16_t)(-x) : (uint16_t)x;
   // 1. Fast attack (~2 ms), slow release (~80 ms) envelope detector
-  if (mag > micEnv) {
-    micEnv += (mag - micEnv) >> 4;  // Fast attack
-  } else {
-    micEnv -= (micEnv - mag) >> 10;  // Slow release
+  uint32_t m = (uint32_t)mag << 6;
+  if (m > micEnvQ)
+  {
+    micEnvQ += (m - micEnvQ) >> 4; // Fast attack
   }
+  else
+  {
+    micEnvQ -= (micEnvQ - m) >> 10; // Slow release
+  }
+  uint16_t micEnv = (uint16_t)(micEnvQ >> 6);
   // 2. Target peak ~1500 (leaves headroom below 2047 before Hilbert overshoot)
   // Max makeup gain = 768 (3.0x), min gain = 64 (0.25x)
   uint16_t targetGain = 768;
-  if (micEnv > 500) {
-    targetGain = (uint16_t)(384000UL / micEnv);  // 1500 * 256 = 384000
-    if (targetGain < 64) targetGain = 64;
+  if (micEnv > 500)
+  {
+    targetGain = (uint16_t)(384000UL / micEnv); // 1500 * 256 = 384000
+    if (targetGain < 64)
+      targetGain = 64;
   }
   // Smooth gain changes to prevent audio pumping/clicks
-  if (targetGain < micGainQ8) {
+  if (targetGain < micGainQ8)
+  {
     micGainQ8 -= ((micGainQ8 - targetGain) >> 3) + 1;
-  } else if (targetGain > micGainQ8) {
+  }
+  else if (targetGain > micGainQ8)
+  {
     micGainQ8 += ((targetGain - micGainQ8) >> 7) + 1;
   }
-  // 3. Apply gain + cubic soft-clipper above +/-1600 to tame Hilbert peaks
+  // 3. Apply gain + hard clip at +/-1950 to tame Hilbert peaks
   int32_t y = ((int32_t)x * micGainQ8) >> 8;
-  if (y > 1950) y = 1950;
-  if (y < -1950) y = -1950;
+  if (y > 1950)
+    y = 1950;
+  if (y < -1950)
+    y = -1950;
   return (int16_t)y;
 }
 
-void sampleMicEnvelopeForCal() {
+void sampleMicEnvelopeForCal()
+{
   uint8_t sreg = SREG;
   cli();
   while (ADCSRA & (1 << ADSC))
@@ -839,12 +1043,14 @@ void sampleMicEnvelopeForCal() {
   int16_t i_val = 0;
   int16_t q_val = (int16_t)(hilbertFilter.update(x, &i_val) >> 15);
   uint16_t env = dsu_mag(i_val, q_val);
-  if (env > calMicPeakEnv) {
+  if (env > calMicPeakEnv)
+  {
     calMicPeakEnv = env;
   }
 }
 
-void processTransmitterSample(int16_t raw) {
+void processTransmitterSample(int16_t raw)
+{
   uint8_t sreg = SREG;
   cli();
   uint32_t base_ftw = carrier_ftw;
@@ -859,26 +1065,35 @@ void processTransmitterSample(int16_t raw) {
   uint16_t phase = dsu_atan2(q_val, i_val);
   int16_t delta_phase = (int16_t)(phase - txPrevPhase);
   txPrevPhase = phase;
-  //if (env >= VOX_SQUELCH_ENV) {
-  if (env >= voxSquelchEnv) {
+
+  if (env >= voxSquelchEnv)
+  {
     int32_t df_ftw = ((int32_t)delta_phase * 8389L) >> 10;
-    if (df_ftw > 137439L) df_ftw = 137439L;
-    if (df_ftw < -137439L) df_ftw = -137439L;
-    uint32_t tx_ftw = usb
-                        ? (base_ftw + (uint32_t)df_ftw)
-                        : (base_ftw - (uint32_t)df_ftw);
+    if (df_ftw > 137439L)
+      df_ftw = 137439L;
+    if (df_ftw < -137439L)
+      df_ftw = -137439L;
+    uint32_t tx_ftw =
+        usb ? (base_ftw + (uint32_t)df_ftw) : (base_ftw - (uint32_t)df_ftw);
     ad9850WriteFast(tx_ftw, 0x00);
     uint16_t pwm = env >> 3;
     OCR2B = (pwm > 255) ? 255 : (uint8_t)pwm;
     last_df_ftw = df_ftw;
-  } else {
+  }
+  else
+  {
     ad9850WriteFast(0, 0x04);
     OCR2B = 0;
     last_df_ftw = 0;
   }
   last_env = env;
 }
-void setup() {
+
+void setup()
+{
+#if TIMING_DEBUG
+  Serial.begin(115200);
+#endif
   dsu_init(DSU_MM_FAST);
   memset(bufI_A, 0, sizeof(bufI_A));
   memset(bufI_B, 0, sizeof(bufI_B));
@@ -906,22 +1121,60 @@ void setup() {
   setupTimer1SampleClock();
   sei();
 }
-void loop() {
-  if (!txActive) {
-    if (blockReady) {
-      processReceiverBlock();
+
+void loop()
+{
+#if TIMING_DEBUG
+  static uint32_t lastPassUs = 0, lastPrintMs = 0;
+  static uint16_t maxPassUs = 0, maxProcUs = 0;
+  {
+    uint32_t tu = micros();
+    uint16_t g = (uint16_t)(tu - lastPassUs);
+    lastPassUs = tu;
+    if (g > maxPassUs)
+      maxPassUs = g;
+  }
+#endif
+  if (!txActive)
+  {
+    if (blockReady)
+    {
+      if (currentUIMode == UI_CAL_VOX)
+      {
+        // Don't feed RX data through the shared Hilbert filter while the VOX
+        // calibration is using it for mic data; keep RX audio silent instead.
+        memset(procBufI, 0, BUF_LEN * sizeof(int16_t));
+      }
+      else
+      {
+#if TIMING_DEBUG
+        uint32_t t0 = micros();
+#endif
+        processReceiverBlock();
+#if TIMING_DEBUG
+        uint16_t d = (uint16_t)(micros() - t0);
+        if (d > maxProcUs)
+          maxProcUs = d;
+#endif
+      }
       blockReady = false;
     }
-    if (currentUIMode == UI_CAL_VOX) {
+    if (currentUIMode == UI_CAL_VOX)
+    {
       static uint32_t lastCalMicMs = 0;
       uint32_t nowMic = millis();
-      if (nowMic != lastCalMicMs) {
+      if (nowMic != lastCalMicMs)
+      {
         lastCalMicMs = nowMic;
         sampleMicEnvelopeForCal();
       }
     }
-  } else {
-    if (txTail != txHead) {
+  }
+  else
+  {
+    // Drain up to 4 queued mic samples per pass (FIFO is 32 deep)
+    for (uint8_t n = 0; n < 4 && txTail != txHead; n++)
+    {
       int16_t sample = txFifo[txTail];
       txTail = (txTail + 1) & TX_FIFO_MASK;
       processTransmitterSample(sample);
@@ -930,20 +1183,79 @@ void loop() {
   servicePTT();
   handleUserInterface();
   uint32_t nowMs = millis();
-  if (!txActive) {
+
+  // Latch the DSP overrun flag for ~2 s so the display can show it, then clear.
+  {
+    static bool overrunTiming = false;
+    static uint32_t overrunSetMs = 0;
+    if (overrun)
+    {
+      if (!overrunTiming)
+      {
+        overrunTiming = true;
+        overrunSetMs = nowMs;
+      }
+      else if (nowMs - overrunSetMs > 2000)
+      {
+        overrun = false;
+        overrunTiming = false;
+      }
+    }
+  }
+
+  // Refresh the display buffers every 100 ms (cheap), in RX and TX
+  {
     static uint32_t lastLcdRefreshMs = 0;
-    if (nowMs - lastLcdRefreshMs >= 100) {
+    if (nowMs - lastLcdRefreshMs >= 100)
+    {
       lastLcdRefreshMs = nowMs;
       updateDisplayBuffers();
     }
-    if (framDirty && (nowMs - lastTuneMs > 500)) {
+  }
+
+  // At most ONE slow job (I2C / SPI) per pass, so loop() gets back to
+  // blockReady / the TX FIFO quickly.
+  if (!txActive)
+  {
+    if (vfoDirty)
+    {
+      vfoDirty = false;
+      syncOscillatorsToVFO(); // Si5351 retune
+    }
+    else if (framDirty && (nowMs - lastTuneMs > 500))
+    {
       saveSettingsToFRAM();
       framDirty = false;
     }
+    else
+    {
+      serviceDisplayIncremental();
+    }
   }
-  serviceDisplayIncremental();
-  if (vfoDirty) {
-    vfoDirty = false;
-    syncOscillatorsToVFO();
+  else
+  {
+    if (vfoDirty)
+    {
+      vfoDirty = false;
+      syncOscillatorsToVFO(); // TX: only updates carrier_ftw (no I2C)
+    }
+    // Only touch the display while the TX FIFO is comfortably short
+    if (((txHead - txTail) & TX_FIFO_MASK) < 4)
+      serviceDisplayIncremental();
   }
+
+#if TIMING_DEBUG
+  if (nowMs - lastPrintMs >= 5000)
+  {
+    lastPrintMs = nowMs;
+    Serial.print(F("maxProc "));
+    Serial.print(maxProcUs);
+    Serial.print(F(" maxPass "));
+    Serial.print(maxPassUs);
+    Serial.print(F(" ovr "));
+    Serial.println((int)overrun);
+    maxProcUs = 0;
+    maxPassUs = 0;
+  }
+#endif
 }
